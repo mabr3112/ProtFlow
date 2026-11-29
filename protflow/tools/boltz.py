@@ -63,7 +63,8 @@ import json
 import shutil
 import logging
 import shlex
-from tempfile import mkdtemp
+from multiprocessing import ProcessError
+from tempfile import TemporaryDirectory, mkdtemp
 from pathlib import Path
 
 # dependencies
@@ -297,6 +298,14 @@ class Boltz(Runner):
     def _collect_scores(out_dir: str) -> pd.DataFrame:
         return collect_boltz_scores(out_dir)
 
+    def _run_predictions(self, boltz_inputs, parsed_options, jobstarter, work_dir, out_dir) -> pd.DataFrame:
+        jobstarter.start(
+            cmds=self._write_cmds(boltz_inputs, parsed_options),
+            jobname=self.name,
+            output_path=work_dir,
+        )
+        return self._collect_scores(out_dir)
+
     def _parse_poses(self, poses: Poses, pose_options: str|list[str], work_dir: str, max_cores: int) -> list[str]:
         '''helper function to parse poses for batch processing.
 
@@ -508,18 +517,7 @@ class Boltz(Runner):
             overwrite=overwrite
         )
 
-        # compile commands# parse options and pose_options:
-        cmds = self._write_cmds(boltz_inputs, parsed_options)
-
-        # run boltz
-        jobstarter.start(
-            cmds = cmds,
-            jobname = f"{self.name}",
-            output_path = work_dir
-        )
-
-        # collect scores
-        scores = self._collect_scores(boltz_out_dir)
+        scores = self._run_predictions(boltz_inputs, parsed_options, jobstarter, work_dir, boltz_out_dir)
 
         # output safety
         if len(scores) == 0:
@@ -540,6 +538,9 @@ class Boltz2Anthropic(Boltz):
     installed ``boltz2-opt``. Use ``BOLTZ2_ANTHROPIC_PRE_CMD`` for environment
     setup. Both settings can also be supplied as constructor arguments.
     Pass kit settings such as ``--mode exact --seeds 1,2`` via ``run(options=...)``.
+
+    Incomplete input/seed ensembles get one retry in fresh workers. A stage
+    writes its score cache only when every requested ensemble is complete.
     """
 
     def __init__(self, boltz_path: str = None, pre_cmd: str = None, jobstarter: JobStarter = None):
@@ -572,6 +573,127 @@ class Boltz2Anthropic(Boltz):
     @staticmethod
     def _collect_scores(out_dir: str) -> pd.DataFrame:
         return collect_boltz2_anthropic_scores(out_dir)
+
+    def _run_predictions(self, boltz_inputs, parsed_options, jobstarter, work_dir, out_dir) -> pd.DataFrame:
+        # A subclass with its own output layout also owns its collection policy.
+        if self._collect_scores is not Boltz2Anthropic._collect_scores:
+            return super()._run_predictions(boltz_inputs, parsed_options, jobstarter, work_dir, out_dir)
+
+        jobs = [_Boltz2PredictionJob(path, options) for path, options in zip(boltz_inputs, parsed_options, strict=True)]
+        self._dispatch_predictions(jobs, jobstarter, self.name, work_dir)
+        ensembles = {}
+        retries = {}
+        retry_dir = Path(out_dir).parent / "retry_outputs"
+        for job in jobs:
+            for source, seed, rows in job.collect_ensembles():
+                key = (source, seed)
+                ensembles[key] = rows
+                if not rows:
+                    target = self._job_output_dir(str(retry_dir), len(retries) + 1)
+                    retries[key] = job.retry(source, seed, target)
+
+        if retries:
+            retry_dir.mkdir()
+            logging.warning("%s retrying %d incomplete input/seed ensembles in fresh workers. See %s",
+                            self.name, len(retries), retry_dir)
+            self._dispatch_predictions(list(retries.values()), jobstarter, f"{self.name}_retry", str(retry_dir))
+            for key, job in retries.items():
+                (_, _, rows), = job.collect_ensembles()
+                ensembles[key] = rows
+
+        incomplete = [f"{source.stem} (seed {seed})" for (source, seed), rows in ensembles.items() if not rows]
+        if incomplete:
+            examples = ", ".join(incomplete[:10])
+            raise ProcessError(
+                f"{self.name} still has {len(incomplete)} incomplete input/seed ensembles after retry: "
+                f"{examples}. See {work_dir} for logs and {retry_dir} for retry outputs."
+            )
+        return pd.DataFrame([row for rows in ensembles.values() for row in rows])
+
+    def _dispatch_predictions(self, jobs, jobstarter, jobname, work_dir):
+        commands = self._write_cmds([str(job.input_path) for job in jobs], [job.options for job in jobs])
+        scripts = []
+        for directory in {job.status_path.parent for job in jobs}:
+            directory.mkdir(exist_ok=True)
+        for job, command in zip(jobs, commands, strict=True):
+            # Keep launcher failures from stopping LocalJobStarter before it has
+            # dispatched the other jobs. Save the original status alongside the job.
+            script = job.status_path.with_suffix(".sh")
+            script.write_text(
+                f'set +e\n( {command} )\nrc=$?\n'
+                f'printf "%s\\n" "$rc" > {shlex.quote(str(job.status_path))}\n',
+                encoding="utf-8",
+            )
+            scripts.append(f"bash {shlex.quote(str(script))}")
+        jobstarter.start(cmds=scripts, jobname=jobname, output_path=work_dir)
+        for job in jobs:
+            job.check_status()
+
+    def save_runner_scorefile(self, scores: pd.DataFrame, scorefile: str) -> None:
+        scorefile = Path(scorefile)
+        with TemporaryDirectory(dir=scorefile.parent) as staging_dir:
+            staged_scorefile = Path(staging_dir) / scorefile.name
+            super().save_runner_scorefile(scores, str(staged_scorefile))
+            staged_scorefile.replace(scorefile)
+
+
+class _Boltz2PredictionJob:
+    """A kit command and the ensembles it is expected to write."""
+
+    def __init__(self, input_path: str, options: str):
+        self.input_path = Path(input_path)
+        self.options = options
+        self.settings, self.flags = parse_generic_options(options, None)
+        self.out_dir = Path(shlex.split(self.settings["out_dir"])[0])
+        self.status_path = self.out_dir.parent / ".launcher" / f"{self.out_dir.name}.exitcode"
+        seed_list = shlex.split(self.settings.get("seeds", self.settings.get("seed", "0")))[0]
+        self.seeds = sorted({int(seed) for seed in seed_list.replace(";", ",").split(",") if seed.strip()})
+        self.samples = int(shlex.split(self.settings.get("diffusion_samples", "1"))[0])
+        if not self.seeds or self.samples < 1:
+            raise ValueError("Boltz2Anthropic requires a nonempty seed list and a positive diffusion sample count.")
+        self.artifacts = ("plddt",) + tuple(
+            kind for kind in ("pae", "pde") if f"write_full_{kind}" in self.flags
+        )
+        self.stock_predictions = self.out_dir / f"boltz_results_{self.input_path.stem}" / "predictions"
+
+    def check_status(self) -> None:
+        try:
+            status = int(self.status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ProcessError(f"No valid Boltz exit status at {self.status_path}. Check job logs.") from exc
+        # 3 can be a post-prediction optimization report or a preflight refusal.
+        # The latter does not produce prediction directories and should fail fast.
+        if status == 3 and ((self.out_dir / "by_seed").is_dir() or self.stock_predictions.is_dir()):
+            logging.warning("Boltz exited with code 3 for %s. Checking prediction files.", self.out_dir)
+        elif status not in (0, 1, 137):
+            raise ProcessError(
+                f"Boltz exited with code {status} for {self.input_path}. "
+                f"Check job logs for {self.out_dir}."
+            )
+
+    def retry(self, source: Path, seed: int, out_dir: str) -> "_Boltz2PredictionJob":
+        settings = {**self.settings, "out_dir": shlex.quote(out_dir)}
+        if "seeds" in settings:
+            settings["seeds"] = str(seed)
+        return _Boltz2PredictionJob(str(source), options_flags_to_string(settings, self.flags))
+
+    def collect_ensembles(self):
+        sources = sorted(self.input_path.glob("*.yaml")) if self.input_path.is_dir() else [self.input_path]
+        stock_layout = len(self.seeds) == 1 and self.stock_predictions.is_dir()
+        for source in sources:
+            name = source.stem
+            properties = (boltz_yaml_reader(source) or {}).get("properties") or []
+            affinity = any(
+                str(key).lower() == "affinity" for entry in properties if isinstance(entry, dict) for key in entry
+            )
+            for seed in self.seeds:
+                model_dir = self.out_dir / "by_seed" / name / f"s{seed}"
+                written_seed = seed
+                if stock_layout:
+                    model_dir = self.stock_predictions / name
+                    written_seed = None
+                rows = _complete_boltz_ensemble(model_dir, name, written_seed, self.samples, self.artifacts, affinity)
+                yield source, seed, rows
 
 
 def convert_poses_to_boltz_yaml(poses: Poses, prefix: str, msa: str = None, overwrite: bool = True, reset_poses: bool = True) -> None:
@@ -1291,10 +1413,14 @@ def _read_boltz_confidence_file(fp: str) -> pd.Series:
     '''Reads boltz confidence output file.'''
     with open(fp, 'r', encoding="UTF-8") as f:
         scores_dict = json.load(f)
+    if not isinstance(scores_dict, dict) or not scores_dict:
+        raise ValueError(f"No Boltz scores in {fp}")
     return pd.Series(scores_dict)
 
 def _boltz_model_scores(model_dir: Path, name: str):
     """Yield the stock model, confidence, affinity and artifact fields for one input."""
+    affinity_path = model_dir / f"affinity_{name}.json"
+    affinity = _read_boltz_confidence_file(affinity_path) if affinity_path.is_file() else None
     for model in sorted(model_dir.iterdir()):
         if model.suffix not in (".cif", ".pdb") or not model.stem.startswith(f"{name}_model_"):
             continue
@@ -1302,12 +1428,43 @@ def _boltz_model_scores(model_dir: Path, name: str):
         scores = _read_boltz_confidence_file(model_dir / f"confidence_{name}_model_{rank}.json")
         scores["description"] = model.stem
         scores["location"] = str(model)
-        affinity = model_dir / f"affinity_{name}.json"
-        if affinity.is_file():
-            scores = pd.concat([scores, _read_boltz_confidence_file(affinity)])
+        if affinity is not None:
+            scores = pd.concat([scores, affinity])
         for header in ("plddt", "pae", "pde"):
             scores[f"{header}_location"] = str(model_dir / f"{header}_{name}_model_{rank}.npz")
         yield model, rank, scores
+
+
+def _seed_qualified_scores(model: Path, name: str, seed: int, rank: int, scores: pd.Series) -> pd.Series:
+    location = model.with_name(f"{name}_s{seed}_{rank}{model.suffix}")
+    if not location.is_symlink() or location.readlink() != Path(model.name):
+        location.symlink_to(model.name)
+    scores["seed"] = seed
+    scores["model_rank"] = rank
+    scores["description"] = location.stem
+    scores["location"] = str(location)
+    return scores
+
+
+def _complete_boltz_ensemble(model_dir: Path, name: str, seed: int | None, samples: int,
+                             artifacts: tuple[str, ...], affinity: bool) -> list[pd.Series]:
+    """Return a whole ranked ensemble or leave the entire unit for retry."""
+    try:
+        if affinity and not (model_dir / f"affinity_{name}.json").is_file():
+            raise FileNotFoundError(f"Missing affinity scores for {name}")
+        models = list(_boltz_model_scores(model_dir, name))
+        if len(models) != samples or {rank for _, rank, _ in models} != set(range(samples)):
+            raise ValueError(f"Expected model ranks 0 through {samples - 1}")
+        for model, _, scores in models:
+            for path in (model, *(Path(scores[f"{kind}_location"]) for kind in artifacts)):
+                if path.stat().st_size == 0:
+                    raise ValueError(f"Empty output file {path.name}")
+    except (OSError, ValueError) as exc:
+        logging.info("Incomplete Boltz ensemble at %s (%s)", model_dir, exc)
+        return []
+    if seed is None:
+        return [scores for _, _, scores in models]
+    return [_seed_qualified_scores(model, name, seed, rank, scores) for model, rank, scores in models]
 
 
 def collect_boltz_scores(boltz_output_dir: str) -> pd.DataFrame:
@@ -1351,21 +1508,18 @@ def collect_boltz2_anthropic_scores(boltz_output_dir: str) -> pd.DataFrame:
 
     Optimized model paths point to seed-qualified sibling links. Their basenames
     are unique across seeds and strip back to the input pose in two index layers.
+    This scans one raw output directory. Use the runner's score cache to get the
+    validated result across the original jobs and any retries.
     """
     rows = []
     for job_dir in sorted(Path(boltz_output_dir).glob("job_*")):
         for seed_dir in sorted(job_dir.glob("by_seed/*/s*")):
             name = seed_dir.parent.name
             seed = int(seed_dir.name[1:])
-            for model, rank, scores in _boltz_model_scores(seed_dir, name):
-                location = seed_dir / f"{name}_s{seed}_{rank}{model.suffix}"
-                if not location.is_symlink() or location.readlink() != Path(model.name):
-                    location.symlink_to(model.name)
-                scores["seed"] = seed
-                scores["model_rank"] = rank
-                scores["description"] = location.stem
-                scores["location"] = str(location)
-                rows.append(scores)
+            rows.extend(
+                _seed_qualified_scores(model, name, seed, rank, scores)
+                for model, rank, scores in _boltz_model_scores(seed_dir, name)
+            )
 
         for model_dir in sorted(job_dir.glob("boltz_results_*/predictions/*")):
             if model_dir.is_dir():
