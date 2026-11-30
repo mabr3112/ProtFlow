@@ -397,7 +397,7 @@ class LocalJobStarter(JobStarter):
         super().__init__()
         self.max_cores = max_cores
 
-    def start(self, cmds: list, jobname: str, wait: bool = True, output_path: str = "./") -> None:
+    def start(self, cmds: list, jobname: str, wait: bool = True, output_path: str = "./", *, continue_on_error: bool = False) -> None:
         """
         Submits a list of commands to be run locally, managing the execution and logging of each command.
 
@@ -410,7 +410,10 @@ class LocalJobStarter(JobStarter):
         wait : bool, optional
             Whether to wait for all commands to complete before returning. Default is True.
         output_path : str, optional
-            Path where output files should be stored. Default is None.
+            Path where output files should be stored.
+        continue_on_error : bool, optional
+            Log failed commands and continue dispatching. Shell launch errors
+            (exit 126 or 127) still raise. Default is False.
 
         Raises
         ------
@@ -423,20 +426,22 @@ class LocalJobStarter(JobStarter):
                 open(error_file, 'w', encoding="UTF-8") as err_file:
                 # Start the process
                 process = subprocess.Popen(command, env=env, executable="/bin/bash", shell=True, stdout=out_file, stderr=err_file)
-            process.command = command # type: ignore ### giving process a custom attribute for later error tractability
+            process.command = command
+            process.error_file = error_file
             return process
 
-        def update_active_processes(active_processes: list, error_file: str) -> list:
-            '''checks how many of the processes are active.
-            wait: wait for process to be finished when removing.'''
-            for process in active_processes: # [:] if copy is required
-                if process.poll() is not None: # process finished
-                    returncode = process.wait()
-                    if returncode != 0:
-                        self.set_last_error_message(error_file)
-                        raise ProcessError(f"Subprocess Crashed. Check last output log of Subprocess! Command: {process.command}")
-                    active_processes.remove(process)
-            return active_processes
+        def update_active_processes(active_processes: list) -> None:
+            for process in active_processes.copy():
+                returncode = process.poll()
+                if returncode is None:
+                    continue
+                active_processes.remove(process)
+                if returncode:
+                    self.set_last_error_message(process.error_file)
+                    message = f"Command exited with status {returncode}: {process.command}. See {process.error_file}"
+                    if not continue_on_error or returncode in (126, 127):
+                        raise ProcessError(message)
+                    logging.warning(message)
 
         # collect environment context
         env = os.environ.copy()
@@ -447,6 +452,7 @@ class LocalJobStarter(JobStarter):
             f.write("\n".join(cmds)+"\n")
 
         # invert cmds to start from the top with .pop()
+        self.last_error_message = None
         cmds = cmds[::-1]
 
         # initialize job loop
@@ -459,7 +465,7 @@ class LocalJobStarter(JobStarter):
 
             # first check if any processes need to be removed
             while len(active_processes) >= self.max_cores:
-                update_active_processes(active_processes, error_file)
+                update_active_processes(active_processes)
                 time.sleep(1) # avoid busy waiting
 
             # setup process:
@@ -471,10 +477,11 @@ class LocalJobStarter(JobStarter):
 
         # wait for completion loop
         while len(active_processes) != 0:
-            update_active_processes(active_processes, error_file)
+            update_active_processes(active_processes)
             time.sleep(1)
 
-        self.set_last_error_message(error_file)
+        if i and self.last_error_message is None:
+            self.set_last_error_message(error_file)
         
         return None
 

@@ -78,7 +78,7 @@ import pandas as pd
 
 # custom
 from ..poses import Poses
-from ..jobstarters import JobStarter
+from ..jobstarters import JobStarter, LocalJobStarter
 from ..runners import Runner, RunnerOutput, prepend_cmd, parse_generic_options
 from .. import require_config, load_config_path
 
@@ -336,6 +336,8 @@ class Rosetta(Runner):
             options (str, optional): Additional options for the Rosetta application. Defaults to None.
             pose_options (list[str] | str, optional): A list of pose-specific options for the Rosetta application. Defaults to None.
             overwrite (bool, optional): If True, overwrite existing output files. Defaults to False.
+            fail_on_missing_output_poses (bool, optional): Require every requested output. By default,
+                local runs log failed commands and return the completed poses.
 
         Returns:
             RunnerOutput: An instance of the RunnerOutput class, containing the processed poses and results of the Rosetta process.
@@ -395,9 +397,14 @@ class Rosetta(Runner):
 
         logging.info(f"Running {self} application {rosetta_exec} in {work_dir} on {len(poses.df.index)} poses.")
 
+        require_all_outputs = fail_on_missing_output_poses or self.fail_on_missing_output_poses
+        expected_outputs = len(poses.df.index) * nstruct
+
         # Look for output-file in pdb-dir. If output is present and correct, then skip RosettaScripts.
         scorefile = os.path.join(work_dir, f"{prefix}_rosetta_scores.{poses.storage_format}")
         if (scores := self.check_for_existing_scorefile(scorefile=scorefile, overwrite=overwrite)) is not None:
+            if require_all_outputs and len(scores) < expected_outputs:
+                raise RuntimeError(f"Cached Rosetta results contain {len(scores)} of {expected_outputs} expected poses.")
             logging.info(f"Found existing scorefile at {scorefile}. Returning {len(scores.index)} poses from previous run without running calculations.")
             output = RunnerOutput(poses=poses, results=scores, prefix=prefix, index_layers=self.index_layers)
             return output.return_poses()
@@ -422,11 +429,15 @@ class Rosetta(Runner):
             cmds = prepend_cmd(cmds = cmds, pre_cmd=self.pre_cmd)
 
         # run
+        local_options = {}
+        if isinstance(jobstarter, LocalJobStarter) and not require_all_outputs:
+            local_options["continue_on_error"] = True
         jobstarter.start(
             cmds=cmds,
             jobname="rosetta",
             wait=True,
-            output_path=f"{work_dir}/"
+            output_path=f"{work_dir}/",
+            **local_options,
         )
 
         # collect scores and rename pdbs.
@@ -435,8 +446,9 @@ class Rosetta(Runner):
         # collect scores
         scores = collect_scores(work_dir=work_dir)
 
-        fail_on_missing_output_poses = fail_on_missing_output_poses or self.fail_on_missing_output_poses
-        if len(scores.index) < len(poses.df.index) * nstruct and fail_on_missing_output_poses == True:
+        if scores.empty:
+            raise RuntimeError("Rosetta produced no complete output poses.")
+        if require_all_outputs and len(scores) < expected_outputs:
             raise RuntimeError("Number of output poses is smaller than number of input poses * nstruct. Some runs might have crashed!")
 
         logging.info(f"Saving scores of {self} at {scorefile}")
