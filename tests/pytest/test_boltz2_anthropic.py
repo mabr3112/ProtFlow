@@ -53,6 +53,9 @@ for source in inputs:
         else:
             dest = args.out_dir / "by_seed" / name / f"s{seed}"
             suffix = "cif"
+            if case == "partial":
+                # The optimized worker leaves this empty directory after moving the models.
+                (args.out_dir / f"boltz_results_{name}" / "predictions" / name).mkdir(parents=True, exist_ok=True)
         dest.mkdir(parents=True)
         (dest / f"affinity_{name}.json").write_text('{"affinity_pred_value": 2.0}')
         for rank in range(args.diffusion_samples):

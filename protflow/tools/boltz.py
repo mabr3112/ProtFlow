@@ -675,7 +675,14 @@ class _Boltz2PredictionJob:
         settings = {**self.settings, "out_dir": shlex.quote(out_dir)}
         if "seeds" in settings:
             settings["seeds"] = str(seed)
-        return _Boltz2PredictionJob(str(source), options_flags_to_string(settings, self.flags))
+        # The optimized writer leaves a stock-style staging directory named for
+        # the pose. Use a distinct batch name, as in the original batch launch.
+        target = Path(out_dir)
+        batch_name = "batch" if source.stem != "batch" else "retry_batch"
+        batch_dir = target.parent.parent / "retry_inputs" / target.name / batch_name
+        batch_dir.mkdir(parents=True)
+        shutil.copy(source, batch_dir)
+        return _Boltz2PredictionJob(str(batch_dir), options_flags_to_string(settings, self.flags))
 
     def collect_ensembles(self):
         sources = sorted(self.input_path.glob("*.yaml")) if self.input_path.is_dir() else [self.input_path]

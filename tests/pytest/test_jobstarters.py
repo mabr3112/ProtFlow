@@ -2,11 +2,20 @@
 # dependencies
 import re
 import time
+from multiprocessing import ProcessError
 import pytest
 
 # customs
 import protflow
 from protflow.jobstarters import split_list, add_timestamp
+
+
+def test_local_jobstarter_propagates_launch_errors_in_lenient_mode(tmp_path):
+    starter = protflow.jobstarters.LocalJobStarter(max_cores=1)
+    with pytest.raises(ProcessError, match="status 127"):
+        starter.start([str(tmp_path / "missing_executable")], jobname="missing",
+                      output_path=str(tmp_path), continue_on_error=True)
+    assert "missing_executable" in starter.last_error_message
 
 def test_split_list():
     tl1 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
