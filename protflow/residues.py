@@ -1483,6 +1483,134 @@ class AtomSelection:
         atomdict = {res_selection.to_rfdiffusion_contig(): atoms}
         return AtomSelection.from_rfd3_input_selection(atomdict, pose=pose, residue_id_format=residue_id_format)
 
+    @staticmethod
+    def from_resname_atom_map(
+        atom_map: dict[str, Any],
+        pose: Any,
+        res_selection: Any = None,
+        model_id: Any = 0,
+        residue_id_format: str = "auto",
+        skip_unmapped: bool = False,
+        skip_missing_atoms: bool = False,
+    ) -> "AtomSelection":
+        """
+        Create an AtomSelection from a custom residue-name to atom-name mapping.
+
+        This is the user-defined counterpart to the built-in ``BKBN`` and
+        ``TIP`` selectors: instead of a fixed alias, the atoms picked for each
+        residue are looked up in *atom_map* by residue name. A pose is always
+        required because residue names have to be read from the structure.
+
+        Atoms are emitted in the order given in *atom_map*, not in the order
+        they appear in the structure, so mappings such as a three-atom tip
+        definition can be used directly for atom-paired operations like RMSD
+        or superposition.
+
+        Parameters
+        ----------
+        atom_map : dict
+            Mapping of residue name to the atoms selected for residues of that
+            name, e.g. ``{"TYR": ("OH", "CD1", "CD2"), "SER": "OG,CB,CA"}``.
+            Keys are matched case-insensitively and whitespace-stripped.
+            Values may be a tuple/list of atom names, a comma-separated string,
+            or an RFD3 alias (``"ALL"``, ``"BKBN"``, ``"TIP"``). A value of
+            ``None`` or an empty sequence selects no atoms for that residue
+            name.
+        pose : str, os.PathLike, Bio.PDB entity
+            Input structure whose residue names and atoms are inspected.
+        res_selection : ResidueSelection, str, optional
+            Residues to apply *atom_map* to. Accepts a ResidueSelection or an
+            RFD3/contig-style string such as ``"A1-10,B5"``. If None, every
+            residue in *pose* is considered.
+        model_id : int or str, optional
+            BioPython model identifier used for structure-backed parsing.
+        residue_id_format : {"auto", "compact", "biopython"}, optional
+            Controls residue ID formatting for atoms loaded from *pose*.
+        skip_unmapped : bool, optional
+            If True, residues whose name is absent from *atom_map* are skipped
+            silently. If False (default), such residues raise a ValueError.
+        skip_missing_atoms : bool, optional
+            If True, mapped atom names that are absent from a residue are
+            skipped. If False (default), missing atoms raise a ValueError.
+
+        Returns
+        -------
+        AtomSelection
+            Selection containing the mapped atoms of all selected residues, in
+            residue-selection order and, within each residue, in *atom_map*
+            order.
+
+        Raises
+        ------
+        TypeError
+            If *atom_map* is not a dictionary.
+        ValueError
+            If *pose* is missing, if a selected residue name is not covered by
+            *atom_map* while ``skip_unmapped`` is False, or if mapped atoms are
+            missing from a residue while ``skip_missing_atoms`` is False.
+
+        Examples
+        --------
+        Select custom tip atoms of residues A1-10 of a pose::
+
+            CUSTOM_TIP_ATOMS = {"ALA": ("CB", "CA", "N"), "TYR": ("OH", "CD1", "CD2"), ...}
+            AtomSelection.from_resname_atom_map(CUSTOM_TIP_ATOMS, pose="input.pdb", res_selection="A1-10")
+
+        Apply the mapping to every residue of a ResidueSelection::
+
+            AtomSelection.from_resname_atom_map(CUSTOM_TIP_ATOMS, pose=pose, res_selection=motif_res)
+        """
+        if not isinstance(atom_map, dict):
+            raise TypeError(f"Parameter :atom_map: must be a dictionary of residue names to atom names. Got {type(atom_map)}: {atom_map}")
+
+        entity = _normalize_biopython_entity(pose, model_id=model_id)
+        if entity is None:
+            raise ValueError("A pose is required for AtomSelection.from_resname_atom_map() because residue names must be read from the structure.")
+
+        # normalize mapping keys so lookups are insensitive to case and padding
+        normalized_map = {str(resname).strip().upper(): atom_names for resname, atom_names in atom_map.items()}
+
+        # collect the residues the mapping is applied to, preserving selection order
+        if res_selection is None:
+            residues = list(_iter_biopython_residues(entity, model_id=model_id))
+        else:
+            if isinstance(res_selection, ResidueSelection):
+                res_selection = res_selection.to_rfdiffusion_contig()
+            elif not isinstance(res_selection, str):
+                raise TypeError(f"Parameter :res_selection: must be a ResidueSelection, a contig-style string, or None. Got {type(res_selection)}: {res_selection}")
+            residues = []
+            for component in _rfd3_components_from_string(res_selection):
+                residues.extend(_matching_residues_for_rfd3_component(component, entity=entity, model_id=model_id))
+
+        atom_ids = []
+        for residue in residues:
+            resname = residue.get_resname().strip().upper()
+            if resname not in normalized_map:
+                if skip_unmapped:
+                    continue
+                raise ValueError(f"Residue name {resname} is not defined in the provided atom map. Available residue names: {sorted(normalized_map)}")
+
+            atom_names = normalized_map[resname]
+            if atom_names is None:
+                continue
+
+            # reuse the RFD3 value parser so ALL/BKBN/TIP aliases keep working
+            names = _atom_names_from_rfd3_value(atom_names, residue=residue)
+            if names is None:
+                selected = list(residue.get_atoms())
+            else:
+                # iterate over the mapped names, not over the residue, so that
+                # the atom order defined in atom_map is preserved
+                available = {atom.get_id(): atom for atom in residue.get_atoms()}
+                missing = [name for name in names if name not in available]
+                if missing and not skip_missing_atoms:
+                    residue_label = f"{_residue_chain_id(residue)}{residue.id[1]}:{resname}"
+                    raise ValueError(f"Could not find atoms {missing} in residue {residue_label}. Available atoms: {list(available)}")
+                selected = [available[name] for name in names if name in available]
+
+            atom_ids.extend(_atom_id_from_biopython_atom(atom, residue_id_format=residue_id_format) for atom in selected)
+
+        return AtomSelection(_unique_atom_ids(atom_ids))
 
     ####################################### OUTPUT #############################################
     def to_tuple(self) -> tuple[AtomID, ...]:

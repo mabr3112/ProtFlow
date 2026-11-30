@@ -278,3 +278,135 @@ def test_atomworks_queries_parse_as_python_expressions(selection):
 def test_empty_selections_cannot_be_converted(selection):
     with pytest.raises(ValueError):
         selection.to_atomworks_query()
+
+
+_CUSTOM_TIP_ATOMS = {
+    "ALA": ("CB", "CA", "N"),
+    "ASN": ("OD1", "ND2", "CG"),
+}
+
+
+def test_from_resname_atom_map_selects_mapped_atoms_in_map_order(tmp_path):
+    """Atoms follow the order given in the map, not the order in the structure."""
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map(_CUSTOM_TIP_ATOMS, pose=pdb_path, res_selection="A1-2")
+
+    assert selection.to_tuple() == (
+        ("A", 1, "CB"),
+        ("A", 1, "CA"),
+        ("A", 1, "N"),
+        ("A", 2, "OD1"),
+        ("A", 2, "ND2"),
+        ("A", 2, "CG"),
+    )
+
+
+def test_from_resname_atom_map_accepts_residue_selection(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map(
+        _CUSTOM_TIP_ATOMS,
+        pose=pdb_path,
+        res_selection=ResidueSelection(["A2"]),
+    )
+
+    assert selection.to_tuple() == (("A", 2, "OD1"), ("A", 2, "ND2"), ("A", 2, "CG"))
+
+
+def test_from_resname_atom_map_without_res_selection_covers_whole_pose(tmp_path):
+    """Unmapped residues such as ligands are skipped when skip_unmapped is set."""
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map(_CUSTOM_TIP_ATOMS, pose=pdb_path, skip_unmapped=True)
+
+    assert selection.to_tuple() == (
+        ("A", 1, "CB"),
+        ("A", 1, "CA"),
+        ("A", 1, "N"),
+        ("A", 2, "OD1"),
+        ("A", 2, "ND2"),
+        ("A", 2, "CG"),
+    )
+
+
+def test_from_resname_atom_map_raises_for_unmapped_residue_name(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    with pytest.raises(ValueError, match="ASN"):
+        AtomSelection.from_resname_atom_map({"ALA": ("CB",)}, pose=pdb_path, res_selection="A1-2")
+
+
+def test_from_resname_atom_map_raises_for_missing_atoms(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    with pytest.raises(ValueError, match="CG1"):
+        AtomSelection.from_resname_atom_map({"ALA": ("CB", "CG1")}, pose=pdb_path, res_selection="A1")
+
+
+def test_from_resname_atom_map_can_skip_missing_atoms(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map(
+        {"ALA": ("CB", "CG1")},
+        pose=pdb_path,
+        res_selection="A1",
+        skip_missing_atoms=True,
+    )
+
+    assert selection.to_tuple() == (("A", 1, "CB"),)
+
+
+@pytest.mark.parametrize("atom_names,expected", [
+    (("CB", "CA"), (("A", 1, "CB"), ("A", 1, "CA"))),
+    ("CB,CA", (("A", 1, "CB"), ("A", 1, "CA"))),
+    ("BKBN", (("A", 1, "N"), ("A", 1, "CA"), ("A", 1, "C"), ("A", 1, "O"))),
+    (None, ()),
+    ((), ()),
+])
+def test_from_resname_atom_map_accepts_atom_name_value_formats(tmp_path, atom_names, expected):
+    """Map values may be sequences, comma-separated strings, or RFD3 aliases."""
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map({"ALA": atom_names}, pose=pdb_path, res_selection="A1")
+
+    assert selection.to_tuple() == expected
+
+
+def test_from_resname_atom_map_matches_residue_names_case_insensitively(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map({" ala ": ("CB",)}, pose=pdb_path, res_selection="A1")
+
+    assert selection.to_tuple() == (("A", 1, "CB"),)
+
+
+def test_from_resname_atom_map_selects_hetero_residues_by_name(tmp_path):
+    """Ligands are addressable through their residue name, like other RFD3 components."""
+    pdb_path = _write_test_pdb(tmp_path)
+
+    selection = AtomSelection.from_resname_atom_map({"LIG": ("O1", "C1")}, pose=pdb_path, res_selection="LIG")
+
+    assert selection.to_tuple() == (
+        ("Z", ("H_LIG", 9, " "), "O1"),
+        ("Z", ("H_LIG", 9, " "), "C1"),
+    )
+
+
+def test_from_resname_atom_map_requires_a_pose():
+    with pytest.raises(ValueError, match="pose"):
+        AtomSelection.from_resname_atom_map(_CUSTOM_TIP_ATOMS, pose=None, res_selection="A1")
+
+
+def test_from_resname_atom_map_rejects_non_dict_atom_map(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    with pytest.raises(TypeError):
+        AtomSelection.from_resname_atom_map(["CA", "CB"], pose=pdb_path, res_selection="A1")
+
+
+def test_from_resname_atom_map_rejects_invalid_res_selection_type(tmp_path):
+    pdb_path = _write_test_pdb(tmp_path)
+
+    with pytest.raises(TypeError):
+        AtomSelection.from_resname_atom_map(_CUSTOM_TIP_ATOMS, pose=pdb_path, res_selection=["A1"])
