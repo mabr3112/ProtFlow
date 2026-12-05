@@ -31,6 +31,8 @@ A record may additionally ask for a *renumbered input*: given the design's own
 input structure and a destination path, the worker rewrites that structure's
 chain/residue numbering into the design's numbering and saves it, so the input
 can be compared against the design without reconstructing the mapping by hand.
+The renumbered copy holds only what the condition spec handed to RFD4: residues
+no contig references never entered the run, so they are left out of it.
 
 Input JSON: ``[{"description": str, "cif_location": str,
 "input_spec": dict | None, "spec_dir": str,
@@ -81,7 +83,9 @@ def _residue_label(chain_id, res_id) -> str:
     return f"{chain_id}{int(res_id)}"
 
 
-def renumber_input_structure(input_location: str, source_index_map: dict, out_path: str) -> dict:
+def renumber_input_structure(
+    input_location: str, source_index_map: dict, out_path: str, input_residues: set | None = None
+) -> dict:
     """
     Rewrite an input structure into the numbering of one generated design.
 
@@ -95,14 +99,29 @@ def renumber_input_structure(input_location: str, source_index_map: dict, out_pa
     out_path : str
         Destination path. The suffix selects the format; ``.cif`` is written
         plain, ``.cif.gz`` / ``.cif.zst`` compressed.
+    input_residues : set of str, optional
+        The residues the condition spec actually handed to RFD4, as
+        ``<chain><res_id>`` labels in original input numbering -- the keys of
+        :func:`build_input_index_map`. Atoms belonging to any other residue are
+        left out of the written structure, so a contig that references only
+        part of the input yields a renumbered copy of exactly that part. When
+        ``None`` (no condition spec available), every atom is written.
 
     Returns
     -------
     dict
-        ``{"renumbered_input": path, "n_renumbered": int, "n_unmapped": int}``.
-        ``n_unmapped`` counts atoms whose residue had no map entry; those keep
-        their original numbering, which is expected for ligands and for any
-        residue the model did not carry over.
+        ``{"renumbered_input": path, "n_renumbered": int, "n_unmapped": int,
+        "n_dropped": int}``. ``n_unmapped`` counts written atoms whose residue
+        had no map entry; those keep their original numbering, which is
+        expected for ligands and for any residue the model did not carry over.
+        ``n_dropped`` counts atoms left out because their residue never entered
+        the RFD4 input.
+
+    Raises
+    ------
+    ValueError
+        If *input_residues* matches no atom at all: that means the labels do
+        not describe this structure, not that RFD4 was given nothing.
     """
     import numpy as np
     import rfproteina.conditions  # noqa: F401 - register annotations before parsing
@@ -117,11 +136,18 @@ def renumber_input_structure(input_location: str, source_index_map: dict, out_pa
 
     new_chain_ids = list(atom_array.chain_id)
     new_res_ids = list(atom_array.res_id)
+    keep = [True] * len(new_res_ids)
     n_renumbered = 0
     n_unmapped = 0
 
     for index, (chain_id, res_id) in enumerate(zip(chain_ids, res_ids)):
-        target = source_index_map.get(f"{chain_id}{int(res_id)}")
+        label = f"{chain_id}{int(res_id)}"
+        # Residues no contig references are not part of the structure RFD4 was
+        # given, so they have no place in a copy of that input.
+        if input_residues is not None and label not in input_residues:
+            keep[index] = False
+            continue
+        target = source_index_map.get(label)
         if target is None:
             n_unmapped += 1
             continue
@@ -136,6 +162,17 @@ def renumber_input_structure(input_location: str, source_index_map: dict, out_pa
     atom_array.chain_id = np.array(new_chain_ids)
     atom_array.res_id = np.array(new_res_ids, dtype=int)
 
+    n_dropped = int(len(keep) - sum(keep))
+    if n_dropped:
+        if not any(keep):
+            raise ValueError(
+                f"None of the {len(keep)} atoms in {input_location} belong to a residue of the RFD4 input; "
+                "the condition spec's residue labels do not describe this structure."
+            )
+        atom_array = atom_array[np.array(keep, dtype=bool)]
+        new_chain_ids = list(atom_array.chain_id)
+        new_res_ids = list(atom_array.res_id)
+
     # Contigs may reorder preserved segments. RFD4's parser requires residues
     # to be ordered within each chain, so write atoms in their new residue
     # order while preserving atom order within a residue and chain appearance.
@@ -145,7 +182,12 @@ def renumber_input_structure(input_location: str, source_index_map: dict, out_pa
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     to_cif_file(atom_array, out_path)
-    return {"renumbered_input": os.path.abspath(out_path), "n_renumbered": n_renumbered, "n_unmapped": n_unmapped}
+    return {
+        "renumbered_input": os.path.abspath(out_path),
+        "n_renumbered": n_renumbered,
+        "n_unmapped": n_unmapped,
+        "n_dropped": n_dropped,
+    }
 
 
 def build_provenance_record(
@@ -301,6 +343,7 @@ def main(args):
                         input_location=record["input_location"],
                         source_index_map=result["source_index_map"],
                         out_path=record["renumbered_input_path"],
+                        input_residues=set(input_index_map) if input_index_map is not None else None,
                     )
                 )
             results.append(result)

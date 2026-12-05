@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -28,7 +29,10 @@ from protflow.tools.rfd4_proteina import (
     selection_to_query,
 )
 
-from protflow.tools.runners_auxiliary_scripts.rfd4_remap_motifs import build_provenance_record
+from protflow.tools.runners_auxiliary_scripts.rfd4_remap_motifs import (
+    build_provenance_record,
+    renumber_input_structure,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -881,3 +885,77 @@ def test_mixed_index_layers_are_rejected(tmp_path):
     scores = pd.DataFrame({"description": ["t_0", "t_0_bsc1_0"]})
     with pytest.raises(RuntimeError):
         runner._resolve_index_layers(poses=poses, scores=scores, default=1)
+
+
+# --------------------------------------------------------------------------- #
+#                            input renumbering                                 #
+# --------------------------------------------------------------------------- #
+
+class _FakeAtomArray:
+    """Minimal stand-in for an AtomArray: the fields the renumberer touches."""
+
+    def __init__(self, chain_id, res_id, atom_name):
+        self.chain_id = np.array(chain_id, dtype=object)
+        self.res_id = np.array(res_id)
+        self.atom_name = np.array(atom_name, dtype=object)
+
+    def __getitem__(self, index):
+        return _FakeAtomArray(self.chain_id[index], self.res_id[index], self.atom_name[index])
+
+    def labels(self):
+        return [f"{chain}{int(res)}" for chain, res in zip(self.chain_id, self.res_id)]
+
+
+class RenumberInputTests(TestCase):
+    """The renumbered copy must describe the structure RFD4 was actually given."""
+
+    def renumber(self, atom_array, source_index_map, input_residues=None, out_path="renumbered.cif"):
+        written = {}
+        parser = ModuleType("atomworks.io.parser")
+        parser.parse = lambda *_, **kwargs: {"assemblies": {"1": [atom_array]}}
+        io_utils = ModuleType("atomworks.io.utils.io_utils")
+        io_utils.to_cif_file = lambda array, path: written.update(array=array, path=path)
+        presets = ModuleType("rfproteina.utils.parse_presets")
+        presets.ANNOTATED_CIF = object()
+        with patch.dict(sys.modules, {
+            "rfproteina": ModuleType("rfproteina"),
+            "rfproteina.conditions": ModuleType("rfproteina.conditions"),
+            "rfproteina.utils": ModuleType("rfproteina.utils"),
+            "rfproteina.utils.parse_presets": presets,
+            "atomworks": ModuleType("atomworks"),
+            "atomworks.io": ModuleType("atomworks.io"),
+            "atomworks.io.parser": parser,
+            "atomworks.io.utils": ModuleType("atomworks.io.utils"),
+            "atomworks.io.utils.io_utils": io_utils,
+        }):
+            result = renumber_input_structure(
+                input_location="input.cif",
+                source_index_map=source_index_map,
+                out_path=out_path,
+                input_residues=input_residues,
+            )
+        return result, written
+
+    def test_residues_outside_the_contig_are_left_out(self):
+        array = _FakeAtomArray(
+            ["A", "A", "A", "B", "L"], [10, 11, 12, 10, 1], ["CA"] * 5
+        )
+        result, written = self.renumber(
+            array,
+            source_index_map={"A11": "A1", "A12": "A2"},
+            input_residues={"A11", "A12", "L1"},
+        )
+        # A10 and B10 are in no contig; the ligand is, and keeps its numbering.
+        self.assertEqual(written["array"].labels(), ["A1", "A2", "L1"])
+        self.assertEqual((result["n_renumbered"], result["n_unmapped"], result["n_dropped"]), (2, 1, 2))
+
+    def test_every_atom_is_written_without_an_input_residue_set(self):
+        array = _FakeAtomArray(["A", "A", "L"], [10, 11, 1], ["CA"] * 3)
+        result, written = self.renumber(array, source_index_map={"A11": "A1"})
+        self.assertEqual(sorted(written["array"].labels()), ["A1", "A10", "L1"])
+        self.assertEqual(result["n_dropped"], 0)
+
+    def test_labels_matching_no_atom_raise_instead_of_emptying_the_file(self):
+        array = _FakeAtomArray(["A", "A"], [10, 11], ["CA", "CA"])
+        with self.assertRaises(ValueError):
+            self.renumber(array, source_index_map={}, input_residues={"Z1"})
