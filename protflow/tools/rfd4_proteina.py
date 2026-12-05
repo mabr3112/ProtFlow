@@ -2071,9 +2071,12 @@ class RFD4Proteina(Runner):
             ``<work_dir>/renumbered_inputs/<description>.cif``, and add a
             ``<prefix>_renumbered_input`` column.  Useful for superimposing an
             input motif onto the design without reconstructing the mapping by
-            hand.  Produces an identical copy when the design preserved the
-            input numbering.  Uses the same worker and *renumber_jobstarter* as
-            *update_motifs*, and can be enabled independently of it.
+            hand.  The copy contains only the residues the condition spec gave
+            to RFD4: anything no contig references is left out.  Produces an
+            identical copy when the design preserved the input numbering and
+            the whole input was used.  Uses the same worker and
+            *renumber_jobstarter* as *update_motifs*, and can be enabled
+            independently of it.
         multiplex_poses : int, optional
             If set to an integer > 1, each design key is duplicated this many
             times before submission to maximise GPU utilisation when the number
@@ -2817,7 +2820,9 @@ def add_source_maps_to_scores(
     renumber_input : bool, optional
         Also write one renumbered copy of each design's input structure under
         ``<work_dir>/renumbered_inputs/``, in that design's own numbering, and
-        add a ``renumbered_input`` column. Requires *input_by_task*.
+        add a ``renumbered_input`` column. The copy is restricted to the
+        residues the condition spec passed to RFD4, so residues outside the
+        contig do not appear in it. Requires *input_by_task*.
     input_by_task : dict, optional
         ``{design_key: input_structure_path}``, used to find the structure each
         design came from. Rows whose ``task`` is absent are skipped with a
