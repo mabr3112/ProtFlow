@@ -2,7 +2,7 @@
 # import submodules
 from . import alphafold3, attnpacker, boltz, colabfold, esmfold, gnina
 from . import gromacs, ligandmpnn, placer, protein_edits, protein_generator
-from . import residue_selectors, rfdiffusion, rosetta, esm, rfdiffusion3, rfd4_proteina, sigmadock, pottsmpnn
+from . import localfold, residue_selectors, rfdiffusion, rosetta, esm, rfdiffusion3, rfd4_proteina, sigmadock, pottsmpnn
 
 # import runners, so we don't have to get them through submodules all the time
 from .alphafold3 import AlphaFold3
@@ -35,3 +35,4 @@ from .caliby import CalibySequenceDesign, CalibyEnsembleSeqDesign, CalibyEnsembl
 from .hydraprot import Hydraprot
 
 from .esmfold2 import ESMFold2, ESMFold2Params
+from .localfold import LocalFold, LocalFoldParams
