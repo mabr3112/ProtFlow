@@ -133,3 +133,8 @@ MMSEQS_PRE_CMD = ""
 # esmfold2
 ESMFOLD2_PYTHON = "" # "/path/to/env/bin/python"
 ESMFOLD2_PRE_CMD = ""
+
+# localfold (colabfold-cuda: cf-af3, cf-af2, cf-ef2)
+LOCALFOLD_DIR = "" # "/path/to/colabfold-cuda" (the checkout holding the built cf-* binaries)
+LOCALFOLD_WEIGHTS_DIR = "" # optional, defaults to ~/.cache/localfold; set a shared path on a cluster
+LOCALFOLD_PRE_CMD = ""
