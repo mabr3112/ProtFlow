@@ -360,3 +360,31 @@ def test_run_reuses_the_scorefile(tmp_path):
     second = _FakeJobStarter(max_cores=1)
     runner.run(poses=_job_poses(tmp_path), prefix="cached", model="ef2", jobstarter=second)
     assert second.cmds is None
+
+
+def test_collect_keeps_inputs_whose_names_end_in_sample(tmp_path):
+    """An input named <x>_sample<N> is one pose, not a cf-af3 diffusion sample of <x>."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    inputs = ["hAChE_0001_sample0", "hAChE_0001_sample1", "hAChE_0001_sample10", "hAChE_0002_sample0"]
+    for name in inputs:
+        _write_fold_outputs(str(out_dir / f"{name}.pdb"))          # cf-ef2: one structure per input
+    scores = collect_localfold_scores(str(out_dir), input_descriptions=set(inputs))
+
+    assert sorted(scores["input_description"]) == sorted(inputs)    # nothing stripped
+    assert set(scores["description"]) == {f"{name}_0001" for name in inputs}
+    assert scores["sample"].isna().all() and (scores["model_rank"] == 1).all()
+    for name in inputs:                                             # each input ranked on its own
+        row = scores[scores["input_description"] == name].iloc[0]
+        assert os.path.realpath(row["location"]) == str(out_dir / f"{name}.pdb")
+
+
+def test_collect_still_expands_real_af3_samples_under_a_sample_named_input(tmp_path):
+    """cf-af3 --samples on an input whose own name ends in _sample must still fan out."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    _write_fold_outputs(str(out_dir / "design_sample3.pdb"), samples=2)   # parent is design_sample3
+    scores = collect_localfold_scores(str(out_dir), input_descriptions={"design_sample3"})
+    assert list(scores["description"]) == ["design_sample3_0001", "design_sample3_0002"]
+    assert set(scores["input_description"]) == {"design_sample3"}
+    assert sorted(scores["sample"]) == [0, 1]
