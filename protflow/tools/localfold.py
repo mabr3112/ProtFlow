@@ -447,7 +447,8 @@ class LocalFold(Runner):
         )
 
         # collect scores
-        scores = collect_localfold_scores(out_dir, output_format=output_format, collect_confidences=collect_confidences)
+        scores = collect_localfold_scores(out_dir, output_format=output_format, collect_confidences=collect_confidences,
+                                          input_descriptions={pose["poses_description"] for pose in poses})
 
         # output safety
         if len(scores) == 0:
@@ -488,7 +489,8 @@ def _rank_structures(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=_key)
 
 
-def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_confidences: bool = False) -> pd.DataFrame:
+def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_confidences: bool = False,
+                             input_descriptions: set = None) -> pd.DataFrame:
     """
     Collect the outputs of a LocalFold run into one DataFrame.
 
@@ -508,6 +510,13 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
     collect_confidences : bool, optional
         Merge ``*_confidences.json`` (PAE matrix, per-atom pLDDT, contact probabilities,
         token ids) into the table as well. Off by default: those arrays are large.
+    input_descriptions : set, optional
+        The pose descriptions the run submitted (one per input). An output whose basename is
+        one of these is taken whole, so an input whose own name ends in ``_sample<N>`` (as
+        poses coming from an upstream sampling step do) is not mistaken for a cf-af3 diffusion
+        sample. A ``<stem>_sample<k>`` / ``<stem>_seed<s>_sample<k>`` output is treated as a
+        sample only when ``<stem>`` is itself a submitted input. When ``None`` (calling the
+        collector directly), every ``_sample<N>`` basename is parsed as a sample, as before.
 
     Returns
     -------
@@ -526,7 +535,10 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
         if _RANKED_SUFFIX.search(base) or not os.path.isfile(structure):
             continue  # a ranked symlink from an earlier collection, or a sample that did not finish
 
-        match = _SAMPLE_SUFFIX.match(base)
+        known = input_descriptions is not None and base in input_descriptions
+        match = None if known else _SAMPLE_SUFFIX.match(base)
+        if match and input_descriptions is not None and match.group("stem") not in input_descriptions:
+            match = None          # a name that merely looks like a sample but has no submitted parent
         stem = match.group("stem") if match else base
         row = {
             "input_description": stem,
