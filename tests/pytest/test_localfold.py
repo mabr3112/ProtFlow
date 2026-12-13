@@ -286,6 +286,8 @@ def test_collect_single_model_per_pose(tmp_path):
 
     assert list(scores["description"]) == ["first_0001"]
     assert scores.loc[0, "location"].endswith("first_0001.pdb")
+    assert os.path.isabs(scores.loc[0, "location"])                 # locations are absolute
+    assert os.path.isabs(scores.loc[0, "summary_confidences_location"])
     assert os.path.realpath(scores.loc[0, "location"]) == str(out_dir / "first.pdb")
     assert scores.loc[0, "plddt"] == scores.loc[0, "mean_plddt"] == 88.0
     assert scores.loc[0, "ptm"] == 0.8 and scores.loc[0, "iptm"] == 0.7

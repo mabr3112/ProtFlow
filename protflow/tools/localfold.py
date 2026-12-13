@@ -528,6 +528,7 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
         ``summary_confidences_location``, ``ranking_scores_location``, ``msa_location``,
         ``relaxed_location``.
     """
+    out_dir = os.path.abspath(out_dir)          # location columns are always absolute, even on a direct call
     poses = {}
     for summary_file in sorted(glob(os.path.join(out_dir, "*_summary_confidences.json"))):
         base = os.path.basename(summary_file).removesuffix("_summary_confidences.json")
