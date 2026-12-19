@@ -129,8 +129,11 @@ EF2_SINGLE_SEQUENCE_MODELS = ("ef2-fast-600m", "ef2-fast-300m")
 #: flags the runner owns - they are derived from poses and may not come through ``options``
 RUNNER_OWNED_OPTIONS = ("job", "out", "batch", "serve", "server", "sequence", "model")
 
-_RANKED_SUFFIX = re.compile(r"_\d{4}$")
+#: ``cf-af3``'s extra structures under ``--samples``/``--seeds``. Only ever matched against a
+#: pose name that was really submitted - never used to guess what a pose is called.
 _SAMPLE_SUFFIX = re.compile(r"^(?P<stem>.+?)(?:_seed(?P<seed>\d+))?_sample(?P<sample>\d+)$")
+#: the shape of a published result, ``<pose>_0001``; two poses may not disagree about one
+_POSE_INDEX_SUFFIX = re.compile(r"^(?P<stem>.+)_\d{4}$")
 
 ############################################ runner ############################################
 
@@ -415,6 +418,7 @@ class LocalFold(Runner):
         self.check_jobs_for_model(poses.poses_list(), model)
 
         # one fold per pose: (output path, input json)
+        check_pose_name_collisions(poses.df["poses_description"])
         os.makedirs(out_dir := os.path.join(work_dir, "output"), exist_ok=True)
         jobs = [
             (os.path.join(out_dir, f"{pose['poses_description']}.{output_format}"), os.path.abspath(pose["poses"]))
@@ -447,12 +451,17 @@ class LocalFold(Runner):
         )
 
         # collect scores
-        scores = collect_localfold_scores(out_dir, output_format=output_format, collect_confidences=collect_confidences,
-                                          input_descriptions={pose["poses_description"] for pose in poses})
+        scores = collect_localfold_scores(out_dir, output_format=output_format, collect_confidences=collect_confidences)
 
         # output safety
         if len(scores) == 0:
-            raise RuntimeError(f"{self} produced no predictions. Check output logs and the output directory for error logs: {work_dir}")
+            structures = [path for path in glob(os.path.join(out_dir, f"*.{output_format}")) if not os.path.islink(path)]
+            summaries = glob(os.path.join(out_dir, "*_summary_confidences.json"))
+            raise RuntimeError(
+                f"{self} produced no predictions: {out_dir} holds {len(structures)} .{output_format} file(s) "
+                f"and {len(summaries)} *_summary_confidences.json file(s). A fold counts only with both. "
+                f"Check the logs in {work_dir}."
+            )
         if (missing := {Path(out).stem for out, _ in jobs} - set(scores["input_description"])):
             raise RuntimeError(f"{self} did not fold {len(missing)} of {len(jobs)} poses, e.g. {sorted(missing)[:3]}. Check the logs in {work_dir}.")
 
@@ -489,17 +498,121 @@ def _rank_structures(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=_key)
 
 
-def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_confidences: bool = False,
-                             input_descriptions: set = None) -> pd.DataFrame:
+def _parents_on_disk(folds: dict) -> set:
+    """
+    Name the poses of a bare output directory, where the submitted names cannot be read.
+
+    Falls back on the one naming property the binaries guarantee: ``cf-af3`` writes the
+    best sample a second time under the plain pose name, so a ``<stem>_sample<k>`` file
+    belongs to ``<stem>`` only when ``<stem>``'s own structure is there as well. Everything
+    else is a pose in its own right, whatever it is called.
+    """
+    samples = {
+        base for base in folds
+        if (match := _SAMPLE_SUFFIX.match(base)) and match.group("stem") in folds
+    }
+    return set(folds) - samples
+
+
+def check_pose_name_collisions(pose_names) -> None:
+    """
+    Refuse a set of pose names in which one pose is named like another pose's ranked output.
+
+    Results are published as ``<pose>_0001.<fmt>``, ``<pose>_0002.<fmt>``, ..., so a run
+    carrying both ``design`` and ``design_0001`` has two poses competing for the file name
+    ``design_0001.<fmt>``: the fold of ``design_0001`` itself, and the best model of
+    ``design``. Nothing downstream could tell them apart, so this is refused up front
+    rather than resolved by a guess.
+
+    Parameters
+    ----------
+    pose_names : iterable of str
+        The pose descriptions of one run.
+
+    Raises
+    ------
+    ValueError
+        Naming each colliding pair.
+    """
+    names = set(pose_names)
+    collisions = sorted(
+        (match.group("stem"), name)
+        for name in names
+        if (match := _POSE_INDEX_SUFFIX.match(name)) and match.group("stem") in names
+    )
+    if collisions:
+        pairs = "; ".join(f"'{stem}' and '{name}'" for stem, name in collisions)
+        raise ValueError(
+            f"These poses cannot be folded in one run, because the second is named like the ranked "
+            f"output of the first: {pairs}. LocalFold publishes every pose's models as "
+            f"'<pose>_0001', '<pose>_0002', ..., so the two would collide. Rename one of each pair, "
+            f"or fold them in separate runs."
+        )
+
+
+def _submitted_inputs(out_dir: str) -> set | None:
+    """
+    Read the names of the submitted poses out of the run directory holding ``out_dir``.
+
+    One fold writes ``<pose>.<fmt>`` plus its two confidence files, all flat in ``output/``,
+    so a name alone cannot say whether ``design_0001`` is a pose of its own or something the
+    collector derived. The run directory answers that: the runner writes the inputs beside
+    ``output/`` and the jobstarter writes the commands next to them. Checked in turn:
+
+    - ``batch_files/*.txt``  - ``<out.<fmt>> --job=<in.json>`` per fold
+    - ``localfold_inputs/*.json``, ``poses_json/*.json`` - the job files written per pose
+    - ``*_cmds*`` - the jobstarter's command file, for a run of one command per pose
+
+    Returns
+    -------
+    set or None
+        The pose names, or ``None`` when the directory holds none of the above (a bare
+        directory of outputs); the caller then falls back to reading every ``_sample<N>``
+        as a diffusion sample.
+    """
+    run_dir = os.path.dirname(os.path.abspath(out_dir))
+    names = set()
+
+    for batch_file in sorted(glob(os.path.join(run_dir, "batch_files", "*.txt"))):
+        with open(batch_file, "r", encoding="UTF-8") as handle:
+            names.update(Path(shlex.split(line)[0]).stem for line in handle if line.strip())
+
+    for sub_dir in ("localfold_inputs", "poses_json"):
+        names.update(Path(job).stem for job in glob(os.path.join(run_dir, sub_dir, "*.json")))
+
+    for cmd_file in sorted(glob(os.path.join(run_dir, "*_cmds*"))):
+        with open(cmd_file, "r", encoding="UTF-8") as handle:
+            for line in handle:
+                names.update(
+                    Path(token.removeprefix("--out=")).stem
+                    for token in shlex.split(line) if token.startswith("--out=")
+                )
+
+    return names or None
+
+
+def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_confidences: bool = False) -> pd.DataFrame:
     """
     Collect the outputs of a LocalFold run into one DataFrame.
 
-    Every structure that carries a ``*_summary_confidences.json`` becomes one row. Where a
-    model wrote several diffusion samples (``<stem>_sample<k>``, ``<stem>_seed<s>_sample<k>``),
-    the samples are the rows and the duplicated best-sample file at ``<stem>`` is dropped.
-    Each pose's rows are ranked best first and published under a symlink
-    ``<stem>_0001.<fmt>``, ``<stem>_0002.<fmt>``, ... so that results carry exactly one index
-    layer whatever the backend and sample count.
+    Every structure that carries a ``*_summary_confidences.json`` becomes one row. Each pose's
+    rows are ranked best first and published under a symlink ``<pose>_0001.<fmt>``,
+    ``<pose>_0002.<fmt>``, ... so that results carry exactly one index layer whatever the
+    backend and sample count.
+
+    No suffix of a pose's own name is interpreted. The names that were submitted are read off
+    the run directory by :func:`_submitted_inputs`, and each output is matched against them:
+    a file named exactly like a submitted pose is that pose's fold, and only the remaining
+    files are matched against ``<submitted pose>_sample<k>`` / ``<submitted pose>_seed<s>_sample<k>``,
+    the extra structures ``cf-af3`` writes under ``--samples``/``--seeds``. An exact name always
+    wins over a sample reading, so ``design`` and ``design_sample0`` can both be poses of the
+    same run. Where a pose has samples, they are the rows and the duplicated best-sample file
+    at the plain name is dropped.
+
+    Called on a bare directory with no run directory around it, the submitted names cannot be
+    read and one documented property of the binaries stands in for them: a ``_sample<k>`` file
+    belongs to a parent only when that parent's own structure is on disk, which ``cf-af3``
+    always writes alongside the samples.
 
     Parameters
     ----------
@@ -510,13 +623,6 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
     collect_confidences : bool, optional
         Merge ``*_confidences.json`` (PAE matrix, per-atom pLDDT, contact probabilities,
         token ids) into the table as well. Off by default: those arrays are large.
-    input_descriptions : set, optional
-        The pose descriptions the run submitted (one per input). An output whose basename is
-        one of these is taken whole, so an input whose own name ends in ``_sample<N>`` (as
-        poses coming from an upstream sampling step do) is not mistaken for a cf-af3 diffusion
-        sample. A ``<stem>_sample<k>`` / ``<stem>_seed<s>_sample<k>`` output is treated as a
-        sample only when ``<stem>`` is itself a submitted input. When ``None`` (calling the
-        collector directly), every ``_sample<N>`` basename is parsed as a sample, as before.
 
     Returns
     -------
@@ -529,22 +635,35 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
         ``relaxed_location``.
     """
     out_dir = os.path.abspath(out_dir)          # location columns are always absolute, even on a direct call
-    poses = {}
+
+    # every finished fold: a structure with its summary confidences beside it. The ranked
+    # symlinks of an earlier collection carry no summary file and so never turn up here.
+    folds = {}
     for summary_file in sorted(glob(os.path.join(out_dir, "*_summary_confidences.json"))):
         base = os.path.basename(summary_file).removesuffix("_summary_confidences.json")
         structure = os.path.join(out_dir, f"{base}.{output_format}")
-        if _RANKED_SUFFIX.search(base) or not os.path.isfile(structure):
-            continue  # a ranked symlink from an earlier collection, or a sample that did not finish
+        if os.path.isfile(structure) and not os.path.islink(structure):
+            folds[base] = (structure, summary_file)
 
-        known = input_descriptions is not None and base in input_descriptions
-        match = None if known else _SAMPLE_SUFFIX.match(base)
-        if match and input_descriptions is not None and match.group("stem") not in input_descriptions:
-            match = None          # a name that merely looks like a sample but has no submitted parent
-        stem = match.group("stem") if match else base
+    inputs = _submitted_inputs(out_dir) or _parents_on_disk(folds)
+    check_pose_name_collisions(inputs)
+
+    # attribute every fold to the pose it came from: the exact name first, then that pose's
+    # samples. Longest name first, so <x>_seed1 claims its own samples before <x> can.
+    origin = {base: (base, None, None) for base in folds if base in inputs}
+    for pose in sorted(inputs, key=len, reverse=True):
+        sample_of_pose = re.compile(rf"^{re.escape(pose)}(?:_seed(?P<seed>\d+))?_sample(?P<sample>\d+)$")
+        for base in folds:
+            if base not in origin and (match := sample_of_pose.match(base)):
+                origin[base] = (pose, match.group("seed"), match.group("sample"))
+
+    poses = {}
+    for base, (pose, seed, sample) in origin.items():
+        structure, summary_file = folds[base]
         row = {
-            "input_description": stem,
-            "seed": int(match.group("seed")) if match and match.group("seed") else None,
-            "sample": int(match.group("sample")) if match else None,
+            "input_description": pose,
+            "seed": int(seed) if seed is not None else None,
+            "sample": int(sample) if sample is not None else None,
             "raw_location": structure,
             "summary_confidences_location": summary_file,
             "confidences_location": os.path.join(out_dir, f"{base}_confidences.json"),
@@ -552,14 +671,32 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
         row.update(_flatten_summary(_read_json(summary_file)))
         if collect_confidences and os.path.isfile(row["confidences_location"]):
             row.update(_read_json(row["confidences_location"]))
-        poses.setdefault(stem, []).append(row)
+        poses.setdefault(pose, []).append(row)
 
-    scores = []
-    for stem, rows in poses.items():
+    ranked = {}
+    for pose, rows in poses.items():
         if len(rows) > 1:
             rows = [row for row in rows if row["sample"] is not None]  # drop the duplicated best-sample file
-        for rank, row in enumerate(_rank_structures(rows), start=1):
-            location = os.path.join(out_dir, f"{stem}_{str(rank).zfill(4)}.{output_format}")
+        ranked[pose] = _rank_structures(rows)
+
+    # nothing is published before every name is known to be free: a half-written output
+    # directory is worse than a refusal, and the error names what would have been lost.
+    clashes = sorted(
+        f"{pose}_{str(rank).zfill(4)}.{output_format}"
+        for pose, rows in ranked.items()
+        for rank, _ in enumerate(rows, start=1)
+        if f"{pose}_{str(rank).zfill(4)}" in folds
+    )
+    if clashes:
+        raise ValueError(
+            f"Ranking the poses of {out_dir} would overwrite finished folds of other poses: "
+            f"{', '.join(clashes)}. Rename the poses so that none is called '<other pose>_<four digits>'."
+        )
+
+    scores = []
+    for pose, rows in ranked.items():
+        for rank, row in enumerate(rows, start=1):
+            location = os.path.join(out_dir, f"{pose}_{str(rank).zfill(4)}.{output_format}")
             target = os.path.basename(row["raw_location"])
             if os.path.islink(location) or os.path.isfile(location):
                 os.remove(location)
@@ -569,9 +706,9 @@ def collect_localfold_scores(out_dir: str, output_format: str = "pdb", collect_c
             row["location"] = location
             row["description"] = Path(location).stem
             for column, path in (
-                ("ranking_scores_location", os.path.join(out_dir, f"{stem}_ranking_scores.csv")),
-                ("msa_location", os.path.join(out_dir, f"{stem}.a3m")),
-                ("relaxed_location", os.path.join(out_dir, f"{stem}_relaxed.{output_format}")),
+                ("ranking_scores_location", os.path.join(out_dir, f"{pose}_ranking_scores.csv")),
+                ("msa_location", os.path.join(out_dir, f"{pose}.a3m")),
+                ("relaxed_location", os.path.join(out_dir, f"{pose}_relaxed.{output_format}")),
             ):
                 row[column] = path if os.path.isfile(path) else None
             scores.append(row)

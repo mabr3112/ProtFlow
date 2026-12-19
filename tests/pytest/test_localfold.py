@@ -14,6 +14,7 @@ from protflow.tools.localfold import (
     LocalFoldParams,
     collect_localfold_scores,
     convert_poses_to_localfold_json,
+    check_pose_name_collisions,
 )
 
 SEQ = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGY"
@@ -78,6 +79,16 @@ def _write_fold_outputs(out_path: str, samples: int = 0, ranking: float = 0.5, r
         }))
     if relaxed:
         (out.parent / f"{out.stem}_relaxed{out.suffix}").write_text("ATOM\n")
+
+
+def _declare_inputs(out_dir, names, output_format: str = "pdb") -> None:
+    """Write the batch file the runner leaves beside output/, naming the submitted poses."""
+    batch_dir = Path(out_dir).parent / "batch_files"
+    batch_dir.mkdir(exist_ok=True)
+    (batch_dir / "batch_0001.txt").write_text("".join(
+        f"{shlex.quote(str(Path(out_dir) / f'{name}.{output_format}'))} --job=/inputs/{name}.json\n"
+        for name in names
+    ))
 
 
 class _FakeJobStarter(JobStarter):
@@ -364,29 +375,147 @@ def test_run_reuses_the_scorefile(tmp_path):
     assert second.cmds is None
 
 
-def test_collect_keeps_inputs_whose_names_end_in_sample(tmp_path):
-    """An input named <x>_sample<N> is one pose, not a cf-af3 diffusion sample of <x>."""
+############################################ pose names are never parsed ############################################
+
+class _StructureOnlyJobStarter(_FakeJobStarter):
+    """A binary that wrote structures but no confidence files."""
+    def start(self, cmds: list, jobname: str, wait: bool = True, output_path: str = None) -> None:
+        self.cmds = cmds
+        for cmd in cmds:
+            for token in shlex.split(cmd):
+                if token.startswith("--batch="):
+                    for line in Path(token.removeprefix("--batch=")).read_text().splitlines():
+                        Path(shlex.split(line)[0]).write_text("ATOM\n")
+
+
+@pytest.mark.parametrize("names", [
+    ("hAChE_0001_sample0", "hAChE_0001_sample1", "hAChE_0001_sample10"),   # an upstream sampling step
+    ("design_0001", "design_0002", "hAChE_FRA_min_acyl_conf_0224_0001"),   # ProtFlow's own indexing
+    ("x_relaxed", "y_confidences", "z_ranking_scores", "w.v2_sample"),     # names shaped like artifacts
+    ("plain", "UPPER_CASE", "with.dots", "0001"),
+])
+def test_collect_reads_no_suffix_of_a_pose_name(tmp_path, names):
+    """Whatever a pose is called, one fold per pose gives one row per pose."""
     out_dir = tmp_path / "output"
     out_dir.mkdir()
-    inputs = ["hAChE_0001_sample0", "hAChE_0001_sample1", "hAChE_0001_sample10", "hAChE_0002_sample0"]
-    for name in inputs:
-        _write_fold_outputs(str(out_dir / f"{name}.pdb"))          # cf-ef2: one structure per input
-    scores = collect_localfold_scores(str(out_dir), input_descriptions=set(inputs))
+    for name in names:
+        _write_fold_outputs(str(out_dir / f"{name}.pdb"))
+    _declare_inputs(out_dir, names)
 
-    assert sorted(scores["input_description"]) == sorted(inputs)    # nothing stripped
-    assert set(scores["description"]) == {f"{name}_0001" for name in inputs}
+    scores = collect_localfold_scores(str(out_dir))
+    assert sorted(scores["input_description"]) == sorted(names)
+    assert set(scores["description"]) == {f"{name}_0001" for name in names}
     assert scores["sample"].isna().all() and (scores["model_rank"] == 1).all()
-    for name in inputs:                                             # each input ranked on its own
+    for name in names:
         row = scores[scores["input_description"] == name].iloc[0]
         assert os.path.realpath(row["location"]) == str(out_dir / f"{name}.pdb")
 
 
-def test_collect_still_expands_real_af3_samples_under_a_sample_named_input(tmp_path):
-    """cf-af3 --samples on an input whose own name ends in _sample must still fan out."""
+def test_collect_expands_samples_of_a_pose_whose_name_ends_in_sample(tmp_path):
+    """cf-af3 --samples on a pose called design_sample3: the samples are still that pose's."""
     out_dir = tmp_path / "output"
     out_dir.mkdir()
-    _write_fold_outputs(str(out_dir / "design_sample3.pdb"), samples=2)   # parent is design_sample3
-    scores = collect_localfold_scores(str(out_dir), input_descriptions={"design_sample3"})
+    _write_fold_outputs(str(out_dir / "design_sample3.pdb"), samples=2)
+    _declare_inputs(out_dir, ["design_sample3"])
+
+    scores = collect_localfold_scores(str(out_dir))
     assert list(scores["description"]) == ["design_sample3_0001", "design_sample3_0002"]
     assert set(scores["input_description"]) == {"design_sample3"}
     assert sorted(scores["sample"]) == [0, 1]
+
+
+def test_collect_prefers_a_submitted_name_over_reading_it_as_a_sample(tmp_path):
+    """design and design_sample0 submitted together: two poses, not one pose with a sample."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    for name in ("design", "design_sample0"):
+        _write_fold_outputs(str(out_dir / f"{name}.pdb"))
+    _declare_inputs(out_dir, ["design", "design_sample0"])
+
+    scores = collect_localfold_scores(str(out_dir))
+    assert sorted(scores["description"]) == ["design_0001", "design_sample0_0001"]
+    assert scores["sample"].isna().all()
+    assert os.path.realpath(scores[scores["input_description"] == "design"].iloc[0]["location"]) == str(out_dir / "design.pdb")
+
+
+@pytest.mark.parametrize("inputs_known", [True, False])
+def test_collect_groups_samples_without_the_run_directory(tmp_path, inputs_known):
+    """On a bare output directory a sample is grouped only when its parent structure exists."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    _write_fold_outputs(str(out_dir / "withsamples.pdb"), samples=2)   # cf-af3 writes the parent too
+    _write_fold_outputs(str(out_dir / "lonely_sample7.pdb"))           # a pose that is merely named so
+    if inputs_known:
+        _declare_inputs(out_dir, ["withsamples", "lonely_sample7"])
+
+    scores = collect_localfold_scores(str(out_dir))
+    assert sorted(set(scores["input_description"])) == ["lonely_sample7", "withsamples"]
+    assert sorted(scores[scores["input_description"] == "withsamples"]["sample"]) == [0, 1]
+    assert scores[scores["input_description"] == "lonely_sample7"]["sample"].isna().all()
+
+
+def test_collect_infers_the_poses_from_a_single_command_run(tmp_path):
+    """cf-af2 writes no batch file; the jobstarter's command file names the poses."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    for name in ("design_0001", "design_0002"):
+        _write_fold_outputs(str(out_dir / f"{name}.pdb"))
+    (tmp_path / "LocalFold_1970-01-01_cmds").write_text("".join(
+        f"/bin/cf-af2 --job=/inputs/{name}.json --out={out_dir}/{name}.pdb --model=model_1_ptm\n"
+        for name in ("design_0001", "design_0002")
+    ))
+    scores = collect_localfold_scores(str(out_dir))
+    assert sorted(scores["description"]) == ["design_0001_0001", "design_0002_0001"]
+
+
+############################################ colliding pose names ############################################
+
+def test_colliding_pose_names_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="'design' and 'design_0001'"):
+        check_pose_name_collisions(["design", "design_0001", "other"])
+    check_pose_name_collisions(["design_0001", "design_0002"])          # no parent submitted: fine
+    check_pose_name_collisions(["design", "design_001", "design_00001"])  # not four digits: fine
+
+
+def test_run_refuses_colliding_pose_names_before_folding(tmp_path):
+    """The check costs nothing and must happen before any GPU time is spent."""
+    jobstarter = _FakeJobStarter(max_cores=1)
+    with pytest.raises(ValueError, match="'design' and 'design_0001'"):
+        _runner(tmp_path).run(poses=_job_poses(tmp_path, names=("design", "design_0001")),
+                              prefix="collide", model="ef2", jobstarter=jobstarter)
+    assert jobstarter.cmds is None
+
+
+def test_collect_refuses_to_overwrite_a_finished_fold(tmp_path):
+    """Same collision reached through a direct call: refuse, and publish nothing."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    for name in ("design", "design_0001"):
+        _write_fold_outputs(str(out_dir / f"{name}.pdb"))
+    _declare_inputs(out_dir, ["design", "design_0001"])
+
+    with pytest.raises(ValueError, match="design_0001"):
+        collect_localfold_scores(str(out_dir))
+    assert (out_dir / "design_0001.pdb").is_file() and not (out_dir / "design_0001.pdb").is_symlink()
+    assert (out_dir / "design_0001.pdb").read_text() == "ATOM\n"        # the real fold is untouched
+
+
+############################################ end to end ############################################
+
+def test_run_folds_poses_named_like_ranked_outputs(tmp_path):
+    """The names a LigandMPNN step hands over (<parent>_0001) fold and collect."""
+    poses = _job_poses(tmp_path, names=("design_0001", "design_0002"))
+    poses = _runner(tmp_path).run(poses=poses, prefix="named", model="ef2.1-fast",
+                                  jobstarter=_FakeJobStarter(max_cores=1))
+
+    assert sorted(poses.df["poses_description"]) == ["design_0001_0001", "design_0002_0001"]
+    assert poses.df["named_plddt"].notna().all()
+    assert os.path.isfile(os.path.join(str(tmp_path), "runs", "named", f"LocalFold_scores.{poses.storage_format}"))
+
+
+def test_run_says_what_it_found_when_nothing_is_collected(tmp_path):
+    """Structures but no confidence files: the error counts both, so the cause is visible."""
+    poses = _job_poses(tmp_path, names=("design_0001", "design_0002"))
+    with pytest.raises(RuntimeError, match=r"2 \.pdb file\(s\) and 0 \*_summary_confidences\.json"):
+        _runner(tmp_path).run(poses=poses, prefix="bare", model="ef2",
+                              jobstarter=_StructureOnlyJobStarter(max_cores=1))
