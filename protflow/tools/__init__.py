@@ -7,9 +7,11 @@ from . import localfold, residue_selectors, rfdiffusion, rosetta, esm, rfdiffusi
 # import runners, so we don't have to get them through submodules all the time
 from .alphafold3 import AlphaFold3
 from .attnpacker import AttnPacker
-from .boltz import Boltz, Boltz2Anthropic, BoltzParams
+from .boltz import Boltz, Boltz2Anthropic, Boltz2Cuda, BoltzParams
 from .intellifold import Intellifold, IntellifoldParams
-from .colabfold import Colabfold
+from .colabfold import Colabfold, ColabfoldCuda
+from .chai import Chai1Cuda
+from .mol1 import Mol1
 from .esmfold import ESMFold
 from .gnina import GNINA
 from .gromacs import Gromacs
@@ -21,7 +23,7 @@ from .rfdiffusion3 import RFdiffusion3, RFD3Params
 from .rfd4_proteina import RFD4Proteina, RFD4Params
 from .rosetta import Rosetta
 from .esm import ESM
-from .protenix import ProtenixPred
+from .protenix import ProtenixPred, ProtenixV2Cuda
 from .sigmadock import SigmaDock
 from .pottsmpnn import (
     EnergyPredictionPottsMPNNParams,

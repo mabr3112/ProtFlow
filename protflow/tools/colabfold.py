@@ -70,6 +70,7 @@ import os
 import shutil
 import logging
 from glob import glob
+from pathlib import Path
 
 # dependencies
 import pandas as pd
@@ -79,6 +80,8 @@ import numpy as np
 from .. import require_config, load_config_path, runners
 from ..runners import Runner, RunnerOutput, prepend_cmd
 from ..poses import Poses, col_in_df
+from ._colabfold_cuda import _CudaRunner, _seeds
+from .localfold import AF2_MODELS, _as_ids, localfold_json_writer
 from ..jobstarters import JobStarter
 
 class Colabfold(Runner):
@@ -598,3 +601,89 @@ def calculate_poses_interaction_pae(prefix:str, poses:Poses, pae_list_col:str, b
     poses.df[f"{prefix}_pae_binder"] = paes_binder
     poses.df[f"{prefix}_pae_target"] = paes_target
     return poses
+
+
+class ColabfoldCuda(_CudaRunner):
+    """Run AlphaFold 2 with cf-af2 and rank checkpoint/seed combinations per pose."""
+
+    binary_name = "cf-af2"
+    model = "model_1_ptm"
+
+    def _prepare_inputs(self, poses, directory, params, json_column):
+        if not json_column and all(p.endswith(".a3m") for p in poses.poses_list()):
+            jobs = []
+            for name, path in zip(poses.df["poses_description"], poses.poses_list()):
+                alignment = Path(path).read_text(encoding="utf-8")
+                if not alignment.startswith(">"):
+                    raise ValueError("Expected a single-chain A3M starting with a FASTA header")
+                first_record = alignment.split("\n>", 1)[0]
+                query = "".join(first_record.splitlines()[1:])
+                if not query.isalpha() or not query.isupper():
+                    raise ValueError(f"Expected an ungapped uppercase A3M query in {path}")
+                protein = {"id": "A", "sequence": query, "unpairedMsa": alignment}
+                jobs.append({"name": name, "sequences": [{"protein": protein}], "dialect": "alphafold3", "version": 4})
+            json_column = "_af2_jobs"
+            poses.df[json_column] = jobs
+        super()._prepare_inputs(poses, directory, params, json_column)
+
+    @staticmethod
+    def _alignments(proteins, path, opts):
+        """cf-af2 expects one external alignment per chain, including repeated copies."""
+        for field, flag in (("unpairedMsa", "a3m"), ("pairedMsa", "paired-a3m")):
+            if not any(protein.get(field) for protein in proteins):
+                continue
+            if flag in opts or "search" in opts:
+                raise ValueError(f"Cannot combine {field} with --{flag} or --search")
+            paths = []
+            for i, protein in enumerate(proteins):
+                alignment = protein.get(field, "")
+                if not alignment and flag == "paired-a3m":
+                    paths.append("")
+                    continue
+                target = path.with_suffix(f".{i}.{flag}")
+                target.write_text(alignment or f">query\n{protein['sequence']}\n", encoding="utf-8")
+                paths.append(str(target))
+            opts[flag] = ",".join(paths)
+        if "paired-a3m" in opts and "a3m" not in opts:
+            raise ValueError("Paired alignments require unpaired A3Ms")
+
+    def _variants(self, job, opts, seeds, models, path):
+        if "samples" in opts:
+            raise ValueError("AF2 uses models and seeds instead of --samples")
+        proteins = [entry["protein"] for entry in job["sequences"]]
+        if any(p.get("modifications") for p in proteins):
+            raise ValueError("AF2 cannot predict modified residues")
+        chains = [p for p in proteins for _ in _as_ids(p.get("id", "A"))]
+        self._alignments(chains, path, opts)
+        for protein in proteins:
+            protein.pop("unpairedMsa", None)
+            protein.pop("pairedMsa", None)
+        job_seeds = _seeds(job, opts, seeds, 0)
+        job.pop("modelSeeds", None)
+        localfold_json_writer(path, job)
+        if models is None:
+            models = ["model_1_multimer_v3" if len(chains) > 1 else self.model]
+        if isinstance(models, str):
+            models = [models]
+        if not models or len(set(models)) != len(models) or set(models) - set(AF2_MODELS):
+            raise ValueError(f"Choose distinct AF2 models from {AF2_MODELS}")
+        for model in models:
+            for seed in job_seeds:
+                yield model, {**opts, "seed": seed}, (seed,), 1
+
+    def run(self, poses: Poses, prefix: str, jobstarter: JobStarter = None, options: str = None,
+            pose_options: str | list[str] = None, overwrite: bool = False, return_top_n_poses: int = 1,
+            *, models: str | list[str] = None, seeds: list[int] = None, json_column: str = None,
+            params=None, msa_setting: str = "empty", collect_confidences: bool = False,
+            batch: bool = False) -> Poses:
+        """Fold FASTA, single-chain A3M or protein-only AF3 jobs.
+
+        Select checkpoints with models. The default chooses model 1 by chain count.
+        Pass return_top_n_poses=None to retain every checkpoint and seed.
+        Enable batch only for cf-af2 builds with native batch support.
+        """
+        return self._predict(
+            poses, prefix, jobstarter=jobstarter, options=options, pose_options=pose_options, params=params,
+            overwrite=overwrite, msa_setting=msa_setting, json_column=json_column, seeds=seeds, models=models,
+            output_format="pdb", batch=batch, collect_confidences=collect_confidences, top_n=return_top_n_poses,
+        )
