@@ -74,6 +74,8 @@ import pandas as pd
 # custom
 from ..poses import Poses, get_format
 from .. import load_config_path, require_config
+from ._colabfold_cuda import _AF3Predictor, _check_fields
+from .localfold import _normalize_modifications, _read_msa, localfold_json_writer
 from ..jobstarters import JobStarter, split_list
 from ..runners import Runner, RunnerOutput, parse_generic_options, options_flags_to_string, prepend_cmd
 from ..utils.biopython_tools import load_sequence_from_fasta, get_sequence_from_pose, biopython_load_structure
@@ -1641,3 +1643,94 @@ def boltz_yaml_reader(in_path: str) -> dict:
     with open(in_path, 'r', encoding="UTF-8") as f:
         out_dict = yaml.safe_load(f)
     return out_dict
+
+
+def _boltz_job(data, name, base):
+    """Translate the supported Boltz YAML fields into a single AF3 job."""
+    _check_fields(data, {"version", "sequences", "constraints"}, "Boltz YAML")
+    job = {"name": name, "dialect": "alphafold3", "version": 4, "sequences": []}
+    for entry in data["sequences"]:
+        (kind, fields), = entry.items()
+        if kind == "ligand":
+            _check_fields(fields, {"id", "ccd", "smiles"}, "ligand")
+            entity = dict(fields)
+            if "ccd" in entity:
+                entity["ccdCodes"] = [entity.pop("ccd")]
+        elif kind in ("protein", "dna", "rna"):
+            _check_fields(fields, {"id", "sequence", "modifications", "msa", "cyclic"}, kind)
+            if fields.get("cyclic"):
+                raise ValueError(f"Unsupported cyclic {kind}")
+            entity = {"id": fields["id"], "sequence": fields["sequence"]}
+            if fields.get("modifications"):
+                entity["modifications"] = _normalize_modifications(fields["modifications"], kind)
+            msa = fields.get("msa")
+            if msa and msa != "empty":
+                if kind != "protein" or msa == "server":
+                    raise ValueError("Expected a local protein A3M. Set msa_setting='server' for remote search.")
+                entity["unpairedMsa"] = _read_msa(str(base / msa))
+                entity["pairedMsa"] = ""
+        else:
+            raise ValueError(f"Unsupported Boltz entity: {kind}")
+        job["sequences"].append({kind: entity})
+
+    for constraint in data.get("constraints", []):
+        (kind, fields), = constraint.items()
+        if kind == "bond":
+            _check_fields(fields, {"atom1", "atom2"}, "bond")
+            job.setdefault("bondedAtomPairs", []).append([fields["atom1"], fields["atom2"]])
+        elif kind in ("contact", "pocket"):
+            keys = {"token1", "token2"} if kind == "contact" else {"binder", "contacts"}
+            _check_fields(fields, keys | {"max_distance"}, kind)
+            converted = {key: fields[key] for key in keys}
+            if "max_distance" in fields:
+                converted["maxDistance"] = fields["max_distance"]
+            job.setdefault("constraints", []).append({kind: converted})
+        else:
+            raise ValueError(f"Unsupported Boltz constraint: {kind}")
+    return job
+
+
+class _BoltzInputPredictor(_AF3Predictor):
+    """Share Boltz YAML and BoltzParams support with Mol-1."""
+
+    def _prepare_inputs(self, poses, directory, params, json_column):
+        yaml_input = not json_column and all(p.endswith((".yaml", ".yml")) for p in poses.poses_list())
+        if not yaml_input and not isinstance(params, BoltzParams):
+            return super()._prepare_inputs(poses, directory, params, json_column)
+        if json_column or (params is not None and not isinstance(params, BoltzParams)):
+            raise ValueError("Use BoltzParams with YAML, FASTA or structure poses, and LocalFoldParams with JSON")
+        if not yaml_input:
+            convert_poses_to_boltz_yaml(poses, prefix=str(directory / "yaml"))
+        sources = [Path(p) for p in poses.poses_list()]
+        if params:
+            # BoltzParams expects .yaml. Retain the source directory for relative MSA paths.
+            staged = directory / "staged_yaml"
+            staged.mkdir()
+            paths = []
+            for i, source in enumerate(sources):
+                data = boltz_yaml_reader(source)
+                for entry in data["sequences"]:
+                    protein = entry.get("protein", {})
+                    if protein.get("msa") and protein["msa"] != "empty":
+                        protein["msa"] = str(source.parent / protein["msa"])
+                target = staged / f"{i}.yaml"
+                boltz_yaml_writer(target, data)
+                paths.append(str(target))
+            poses.df["poses"] = paths
+            params.generate_yaml_files(poses, str(directory / "params"))
+
+        inputs = directory / "inputs"
+        inputs.mkdir()
+        paths = []
+        for i, (source, pose) in enumerate(zip(sources, poses)):
+            data = boltz_yaml_reader(pose["poses"])
+            base = Path.cwd() if params else source.parent
+            job = _boltz_job(data, pose["poses_description"], base)
+            paths.append(localfold_json_writer(str(inputs / f"{i}.json"), job))
+        poses.df["poses"] = paths
+
+
+class Boltz2Cuda(_BoltzInputPredictor):
+    """Run Boltz-2 with cf-af3 using Boltz YAML, BoltzParams or LocalFold inputs."""
+
+    model = "boltz2"

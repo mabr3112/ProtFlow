@@ -227,3 +227,38 @@ For each pose, the value will be pulled from that column.
     )
 
 
+
+.. _boltz-cuda:
+
+Boltz-2 with colabfold-cuda
+---------------------------
+
+Complete :doc:`colabfold_cuda` first. This example predicts two samples
+per seed, then keeps the highest-ranked sample from each seed.
+
+.. code-block:: python
+
+    from protflow.jobstarters import LocalJobStarter
+    from protflow.poses import Poses
+    from protflow.tools import Boltz2Cuda
+
+    poses = Poses(["ubiquitin.fa"], work_dir="cuda_examples")
+    runner = Boltz2Cuda(jobstarter=LocalJobStarter(max_cores=1))
+    poses = runner.run(
+        poses, prefix="boltz_cuda", seeds=[1, 2],
+        options="--samples=2", return_top_n_models=1,
+    )
+    print(poses.df[["poses_description", "boltz_cuda_seed",
+                    "boltz_cuda_sample", "boltz_cuda_ranking_score"]])
+
+Expect two rows. Omit ``return_top_n_models`` to keep all four.
+The runner reads the ranking CSV and excludes the extra copy of the
+best sample. CUDA ranking scores differ from stock Boltz confidence scores.
+
+You can also pass Boltz YAML poses or add entities through ``BoltzParams``.
+The converter supports chain IDs and copies, local protein A3Ms, residue
+modifications, CCD or SMILES ligands, bonds, pockets and contacts. Paths
+in YAML resolve relative to the YAML file. For templates, start with an
+AF3 job or ``LocalFoldParams``. Boltz YAML ``properties``, cyclic chains
+and unsupported constraint fields raise an error before submission.
+Pass native ``cf-af3`` flags in ``options``.

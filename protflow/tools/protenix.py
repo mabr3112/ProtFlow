@@ -120,6 +120,8 @@ import pandas as pd
 from .. import require_config, load_config_path, runners
 from ..runners import Runner, RunnerOutput, prepend_cmd
 from ..poses import Poses, col_in_df, description_from_path
+from ._colabfold_cuda import _AF3Predictor, _check_fields, _positive
+from .localfold import idx_to_char
 from ..jobstarters import JobStarter, split_list
 from ..utils.biopython_tools import load_sequence_from_fasta
 from ..utils.openbabel_tools import openbabel_fileconverter
@@ -1184,3 +1186,58 @@ def write_json(data, path):
     with open(path, 'w', encoding="UTF-8") as j:
         json.dump(data, j, indent=2)
     return path
+
+
+class ProtenixV2Cuda(_AF3Predictor):
+    """Run Protenix-v2 with cf-af3 using LocalFold inputs or native Protenix jobs."""
+
+    model = "protenix2"
+
+    def _convert_job(self, job, base):
+        if job.get("dialect") == "alphafold3" or all(
+            next(iter(entry)) in ("protein", "rna", "dna", "ligand") and "id" in next(iter(entry.values()))
+            for entry in job["sequences"]
+        ):
+            return job
+        msa_keys = {"unpairedMsaPath", "pairedMsaPath"}
+        _check_fields(job, {"name", "sequences", "modelSeeds"} | msa_keys, "Protenix job")
+        result = {key: job[key] for key in ("name", "modelSeeds") if key in job}
+        result.update(dialect="alphafold3", version=4, sequences=[])
+        kinds = {"proteinChain": "protein", "dnaSequence": "dna", "rnaSequence": "rna",
+                 "ligand": "ligand", "ion": "ligand", "ions": "ligand"}
+        proteins = sum("proteinChain" in entry for entry in job["sequences"])
+        if msa_keys.intersection(job) and proteins != 1:
+            raise ValueError("Top-level Protenix MSAs require exactly one protein entity")
+        offset = 0
+        for entry in job["sequences"]:
+            (key, fields), = entry.items()
+            if key not in kinds:
+                raise ValueError(f"Unsupported Protenix entity: {key}")
+            kind = kinds[key]
+            count = _positive(fields.get("count", 1), "count")
+            ids = [idx_to_char(i) for i in range(offset, offset + count)]
+            offset += count
+            entity = {"id": ids if count > 1 else ids[0]}
+            if kind == "ligand":
+                _check_fields(fields, {"count", key}, key)
+                value = fields[key]
+                if key != "ligand" or value.startswith("CCD_"):
+                    entity["ccdCodes"] = [value.removeprefix("CCD_")]
+                elif value.startswith("FILE_"):
+                    raise ValueError("Unsupported Protenix FILE_ ligand")
+                else:
+                    entity["smiles"] = value
+            else:
+                allowed = {"count", "sequence"}
+                if kind == "protein":
+                    allowed.update(msa_keys)
+                    for msa in msa_keys:
+                        if msa in fields and msa in job:
+                            raise ValueError(f"Duplicate {msa} in Protenix job")
+                        path = fields.get(msa, job.get(msa))
+                        if path:
+                            entity[msa.removesuffix("Path")] = (base / path).read_text(encoding="utf-8")
+                _check_fields(fields, allowed, key)
+                entity["sequence"] = fields["sequence"]
+            result["sequences"].append({kind: entity})
+        return result
